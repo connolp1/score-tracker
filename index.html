@@ -355,6 +355,7 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 };
+try { localStorage.removeItem("lt-teams2"); } catch (e) {} // old, possibly incomplete team cache
 // Inside the Claude viewer outside sites are blocked, so the page falls back to a saved snapshot
 // of the same ESPN feeds published next to it (snap/*.json). On a normal website it always reads live.
 let snapshotAt = null;
@@ -902,21 +903,29 @@ function scoreFx(g, side) {
 }
 
 // ---- Favorites picker: every team in each league ----
-let teamLists = store.get("lt-teams2", null);
+const TEAM_MIN = { NFL: 32, NCAAF: 60, NHL: 32, NBA: 30, MLB: 30 };
+const teamCount = (obj, lg) => Object.keys(obj).filter(k => leagueOf(k) === lg).length;
+const listsComplete = obj => Object.keys(TEAM_MIN).every(lg => teamCount(obj, lg) >= TEAM_MIN[lg]);
+let teamLists = store.get("lt-teams3", null);
 async function loadTeamLists() {
-  if (teamLists && Date.now() - teamLists.at < DAY) { Object.entries(teamLists.teams).forEach(([k, v]) => { if (!TEAMS[k]) { TEAMS[k] = v.slice(0, 4); TEAMS[k].full = v[4]; } }); return; }
+  if (teamLists && Date.now() - teamLists.at < DAY && listsComplete(teamLists.teams)) {
+    Object.entries(teamLists.teams).forEach(([k, v]) => { if (!TEAMS[k]) { TEAMS[k] = v.slice(0, 4); TEAMS[k].full = v[4]; } });
+    return;
+  }
   const teams = {};
+  const keep = k => { teams[k] = [...TEAMS[k].slice(0, 4), TEAMS[k].full]; };
   await Promise.allSettled(["NFL", "NHL", "NBA", "MLB"].map(async lg => {
-    const d = await getJSON(`${ESPN}/${LEAGUES[lg].path}/teams`);
-    d.sports[0].leagues[0].teams.forEach(({ team }) => { const k = addTeam(lg, team); teams[k] = [...TEAMS[k].slice(0, 4), TEAMS[k].full]; });
+    const d = await getJSON(`${ESPN}/${LEAGUES[lg].path}/teams?limit=100`);
+    const lgs = (d.sports && d.sports[0] && d.sports[0].leagues) || [];
+    lgs.forEach(l => (l.teams || []).forEach(({ team }) => keep(addTeam(lg, team))));
   }));
   try { // college: every FBS team on this week's schedule
     const d = await getJSON(`${ESPN}/${LEAGUES.NCAAF.path}/scoreboard?groups=80&limit=300`);
-    (d.events || []).forEach(e => e.competitions[0].competitors.forEach(c => { const k = addTeam("NCAAF", c.team); teams[k] = [...TEAMS[k].slice(0, 4), TEAMS[k].full]; }));
+    (d.events || []).forEach(e => e.competitions[0].competitors.forEach(c => keep(addTeam("NCAAF", c.team))));
   } catch (e) {}
-  teamLists = { at: Date.now(), teams };
-  store.set("lt-teams2", teamLists);
   if (!$("picker").hidden) renderPicker();
+  if (listsComplete(teams)) { teamLists = { at: Date.now(), teams }; store.set("lt-teams3", teamLists); }
+  else setTimeout(() => loadTeamLists().catch(() => {}), 60000); // a league didn't load: try again in a minute, don't cache a partial list
 }
 function renderPicker() {
   $("picker-body").innerHTML = ["NFL", "NCAAF", "NHL", "NBA", "MLB"].map(lg => {
