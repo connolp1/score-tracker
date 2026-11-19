@@ -133,11 +133,15 @@ main {
 
 /* Team picker */
 .picker { position: fixed; inset: 0; z-index: 20; background: color-mix(in srgb, var(--ink) 75%, transparent); display: flex; align-items: center; justify-content: center; padding: 1rem; }
-.picker-card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; width: min(100%, 46rem); max-height: 90%; display: flex; flex-direction: column; }
-.picker-card header { border: 0; padding: 1rem 1.2rem; border-bottom: 1px solid var(--line); justify-content: space-between; }
+.picker-card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; width: min(100%, 46rem); max-height: 90vh; max-height: 90dvh; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.picker-card header { flex: none; border: 0; padding: 1rem 1.2rem; border-bottom: 1px solid var(--line); justify-content: space-between; }
 .picker-card h3 { margin: 0; font: 800 1.3rem/1 var(--display); letter-spacing: 0.06em; text-transform: uppercase; }
 .picker-card p { margin: 0.3rem 0 0; color: var(--muted); font-size: 0.85rem; }
-.picker-body { overflow-y: auto; padding: 1rem 1.2rem; display: flex; flex-direction: column; gap: 1rem; }
+.picker-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; padding: 1rem 1.2rem; display: flex; flex-direction: column; gap: 1rem; }
+.pick-jump { flex: none; display: flex; gap: 0.5rem; padding: 0.7rem 1.2rem; border-bottom: 1px solid var(--line); overflow-x: auto; }
+.pick-jump button { flex: none; font: 700 0.85rem/1 var(--display); letter-spacing: 0.08em; color: #fff; background: transparent; border: 2px solid var(--line); border-radius: 999px; padding: 0.45rem 0.9rem; cursor: pointer; }
+.pick-jump button[data-jump="NFL"] { border-color: var(--nfl); } .pick-jump button[data-jump="NCAAF"] { border-color: var(--ncaaf); }
+.pick-jump button[data-jump="NHL"] { border-color: var(--nhl); } .pick-jump button[data-jump="NBA"] { border-color: var(--nba); } .pick-jump button[data-jump="MLB"] { border-color: var(--mlb); }
 .picker-body h4 { margin: 0 0 0.5rem; font: 700 0.8rem/1 var(--display); letter-spacing: 0.14em; color: var(--muted); }
 .pick-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr)); gap: 0.5rem; }
 .pick {
@@ -255,11 +259,10 @@ aside { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
   padding-left: max(16px, env(safe-area-inset-left, 0px));
 }
 .crawl { flex: 1; overflow: hidden; display: flex; align-items: center; min-width: 0; }
-.crawl-inner { display: flex; white-space: nowrap; animation: crawl 70s linear infinite; }
-.crawl-inner span { padding: 0 1.4rem; font-size: 1rem; border-right: 1px solid var(--line); }
+.crawl-inner { flex: none; display: flex; white-space: nowrap; will-change: transform; }
+.crawl-inner span { flex: none; padding: 0 1.4rem; font-size: 1rem; border-right: 1px solid var(--line); }
 .crawl-inner span b { font-family: var(--display); font-weight: 700; color: var(--amber); letter-spacing: 0.04em; margin-right: 0.4rem; text-transform: uppercase; }
 
-@keyframes crawl { from { transform: translateX(0); } to { transform: translateX(-50%); } }
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--live) 60%, transparent); } 70% { box-shadow: 0 0 0 0.5rem transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
 @keyframes flash { 0% { color: var(--amber); transform: scale(1.25); } 100% { transform: scale(1); } }
 
@@ -305,6 +308,9 @@ aside { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
       <div><h3 id="picker-title">Pick your teams</h3><p>Tap a team to add or remove it. Saved on this device.</p></div>
       <button class="btn solid" id="picker-done" type="button">Done</button>
     </header>
+    <nav class="pick-jump" id="pick-jump" aria-label="Jump to league">
+      <button type="button" data-jump="NFL">NFL</button><button type="button" data-jump="NCAAF">NCAA FB</button><button type="button" data-jump="NHL">NHL</button><button type="button" data-jump="NBA">NBA</button><button type="button" data-jump="MLB">MLB</button>
+    </nav>
     <div class="picker-body" id="picker-body"></div>
   </div>
 </div>
@@ -874,7 +880,24 @@ function renderTicker() {
   if (html === lastTickerHTML) return;   // don't restart the crawl unless the content changed
   lastTickerHTML = html;
   $("crawl").innerHTML = html + html;
+  startCrawl();
 }
+// The crawl is driven from script with a pixel distance, because Safari freezes a CSS percentage
+// animation that started while the ticker was still empty.
+let crawlAnim = null;
+function startCrawl() {
+  const el = $("crawl");
+  if (crawlAnim) { crawlAnim.cancel(); crawlAnim = null; }
+  if (!el.animate || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const half = el.scrollWidth / 2;
+  if (!half) return;
+  const pxPerSec = parseFloat(getComputedStyle(document.documentElement).fontSize) * 5;
+  crawlAnim = el.animate([{ transform: "translate3d(0,0,0)" }, { transform: `translate3d(${-half}px,0,0)` }],
+    { duration: half / pxPerSec * 1000, iterations: Infinity, easing: "linear" });
+}
+let crawlResize;
+addEventListener("resize", () => { clearTimeout(crawlResize); crawlResize = setTimeout(startCrawl, 300); });
+document.fonts && document.fonts.ready.then(startCrawl);
 function renderStatus(err) {
   const el = $("feed-status");
   el.classList.toggle("err", !!err);
@@ -933,7 +956,7 @@ function renderPicker() {
     const body = teams.length
       ? `<div class="pick-row">${teams.map(t => `<button type="button" class="pick" data-team="${t}" aria-pressed="${favs.has(t)}">${teamBox(t)}${esc(TEAMS[t][0])}${STAR}</button>`).join("")}</div>`
       : `<p>Loading teams…</p>`;
-    return `<div><h4>${lg === "NCAAF" ? "NCAA FOOTBALL" : lg}</h4>${body}</div>`;
+    return `<div id="pick-${lg}"><h4>${lg === "NCAAF" ? "NCAA FOOTBALL" : lg}</h4>${body}</div>`;
   }).join("");
 }
 
@@ -943,6 +966,11 @@ document.querySelectorAll(".chip").forEach(b => b.addEventListener("click", () =
   document.querySelectorAll(".chip").forEach(c => c.setAttribute("aria-pressed", String(c === b)));
   renderGames();
 }));
+$("pick-jump").addEventListener("click", e => {
+  const b = e.target.closest("[data-jump]"); if (!b) return;
+  const sec = $("pick-" + b.dataset.jump), body = $("picker-body");
+  if (sec) body.scrollTop += sec.getBoundingClientRect().top - body.getBoundingClientRect().top - 8;
+});
 $("edit-favs").addEventListener("click", () => { renderPicker(); $("picker").hidden = false; $("picker-done").focus(); });
 const closePicker = () => { $("picker").hidden = true; $("edit-favs").focus(); refresh(); };
 $("picker-done").addEventListener("click", closePicker);
