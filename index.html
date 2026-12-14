@@ -858,6 +858,9 @@ function renderGames() {
 
 // Featured: your live favorite, else any live game, else your next favorite game, else the next game
 function featuredGame() {
+  // a game picked on the phone remote wins, until it has been over for 6 hours
+  const pin = store.get("lt-pin", null), pg = pin && games.find(g => g.id === pin);
+  if (pg && !(pg.st === "final" && Date.now() - pg.date > 6 * 3600000)) return pg;
   const fav = favGames();
   return fav.find(g => g.st === "live") || games.filter(g => g.top && g.st === "live").sort((a, b) => (a.lg === "NFL" ? -1 : 0) - (b.lg === "NFL" ? -1 : 0))[0]
     || fav.find(g => g.st === "pre" && g.date - Date.now() < 20 * 3600000)
@@ -1142,6 +1145,82 @@ setInterval(rotate, 8000);
 setInterval(() => { if (window.innerWidth >= 1200) { page++; renderGames(); } }, 15000);
 setInterval(tickClock, 10000);
 try { navigator.wakeLock && navigator.wakeLock.request("screen").catch(() => {}); } catch (e) {}
+
+// ---- Phone remote (remote.html) ----
+// The phone sends settings through ntfy.sh, a free message relay that needs no account. This page listens for
+// them (live connection, plus a check every 10 seconds). Everything here is wrapped so that if ntfy.sh can't be
+// reached, or anything goes wrong, the board keeps working exactly as before with the settings saved on this TV.
+try {
+  const RELAY = "https://ntfy.sh/", RC_ABC = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  let rcCode = store.get("lt-remote", null);
+  const q = new URLSearchParams(location.search).get("remote");
+  if (q && /^[A-Za-z0-9-]{6,14}$/.test(q)) { rcCode = q.replace(/-/g, "").toUpperCase(); store.set("lt-remote", rcCode); }
+  if (!rcCode) {
+    const rnd = new Uint8Array(8); (window.crypto || window.msCrypto).getRandomValues(rnd);
+    rcCode = Array.from(rnd, n => RC_ABC[n % RC_ABC.length]).join(""); store.set("lt-remote", rcCode);
+  }
+  const rcUrl = RELAY + "liveticker-" + rcCode.toLowerCase();
+  const rcPretty = rcCode.replace(/(.{4})(?=.)/g, "$1-");
+  let rcLast = store.get("lt-remote-last", null), rcShared = false, rcTimer = null;
+
+  const rcBadge = () => {
+    let el = $("remote-code");
+    if (!el) { el = document.createElement("span"); el.id = "remote-code"; el.className = "sample"; document.querySelector(".head-right").prepend(el); }
+    el.textContent = "Remote code " + rcPretty;
+    el.hidden = !!store.get("lt-remote-seen", false);   // shown until the phone has connected once
+    const p = document.querySelector("#picker .picker-card p");
+    if (p) p.textContent = "Tap a team to add or remove it. Phone remote code: " + rcPretty;
+  };
+  // Send this TV's own settings, so the phone starts from them (first run, or after editing favorites on the TV)
+  const rcShare = () => {
+    rcShared = true;
+    fetch(rcUrl, { method: "POST", body: JSON.stringify({ app: "liveticker", from: "tv", favs: [...favs], city: homeCity, league, pin: store.get("lt-pin", null) }) })
+      .then(r => r.json()).then(m => { if (m && m.id) { rcLast = m.id; store.set("lt-remote-last", m.id); } }).catch(() => {});
+  };
+  const rcApply = s => {
+    let favChange = false;
+    if (Array.isArray(s.favs)) {
+      const next = [...new Set(s.favs.filter(k => typeof k === "string" && /^[A-Z]+:./.test(k)).map(k => ALIAS[k] || k))];
+      if (next.slice().sort().join() !== [...favs].sort().join()) { favs.clear(); next.forEach(k => favs.add(k)); saveFavs(); favChange = true; }
+    }
+    if (typeof s.city === "string" && s.city.trim() && s.city.trim() !== homeCity) { homeCity = s.city.trim(); store.set("lt-city", homeCity); weatherRefresh(); }
+    if ("pin" in s) store.set("lt-pin", typeof s.pin === "string" ? s.pin : null);
+    if (typeof s.league === "string" && s.league !== league) { const b = document.querySelector(`.chip[data-league="${s.league}"]`); if (b) b.click(); }
+    if (!$("picker").hidden) renderPicker();
+    renderAll();
+    if (favChange) refresh();   // a new college favorite needs the full college slate
+  };
+  const rcHandle = m => {
+    if (!m || m.event !== "message" || !m.id || m.id === rcLast) return;
+    rcLast = m.id; store.set("lt-remote-last", m.id);
+    let s; try { s = JSON.parse(m.message); } catch (e) { return; }
+    if (!s || s.app !== "liveticker" || s.from !== "phone") return;
+    store.set("lt-remote-seen", true); rcBadge();
+    rcApply(s);
+    if (s.reload && Date.now() / 1000 - m.time < 120) setTimeout(() => location.reload(), 300);
+  };
+  const rcPoll = async () => {
+    try {
+      const ctl = typeof AbortController === "function" ? new AbortController() : null;
+      const tm = ctl && setTimeout(() => ctl.abort(), 10000);
+      const r = await fetch(rcUrl + "/json?poll=1&since=latest", { cache: "no-store", signal: ctl && ctl.signal });
+      clearTimeout(tm);
+      if (!r.ok) return;
+      const lines = (await r.text()).trim().split("\n").filter(Boolean);
+      if (!lines.length) { if (!rcShared) rcShare(); return; }
+      rcHandle(JSON.parse(lines[lines.length - 1]));
+    } catch (e) {}
+  };
+  rcBadge();
+  rcPoll();
+  setInterval(rcPoll, 10000);
+  if (typeof EventSource === "function") {
+    const es = new EventSource(rcUrl + "/sse");
+    es.onmessage = e => { try { rcHandle(JSON.parse(e.data)); } catch (x) {} };
+  }
+  $("picker-body").addEventListener("click", e => { if (e.target.closest(".pick")) { clearTimeout(rcTimer); rcTimer = setTimeout(rcShare, 3000); } });
+  document.addEventListener("submit", e => { if (e.target.id === "city-form") setTimeout(rcShare, 500); });
+} catch (e) { console.warn("phone remote off", e); }
 </script>
 </body>
 </html>
