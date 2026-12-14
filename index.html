@@ -27,6 +27,7 @@
   --nhl: #B98CFF;
   --mlb: #FF6B6B;
   --nba: #3CC8E8;
+  --ncaam: #FF7AC6;
   --display: "Saira Condensed", "Arial Narrow", "Roboto Condensed", sans-serif;
   --body: "Barlow", "Segoe UI", system-ui, sans-serif;
 }
@@ -141,7 +142,7 @@ main {
 .pick-jump { flex: none; display: flex; gap: 0.5rem; padding: 0.7rem 1.2rem; border-bottom: 1px solid var(--line); overflow-x: auto; }
 .pick-jump button { flex: none; font: 700 0.85rem/1 var(--display); letter-spacing: 0.08em; color: #fff; background: transparent; border: 2px solid var(--line); border-radius: 999px; padding: 0.45rem 0.9rem; cursor: pointer; }
 .pick-jump button[data-jump="NFL"] { border-color: var(--nfl); } .pick-jump button[data-jump="NCAAF"] { border-color: var(--ncaaf); }
-.pick-jump button[data-jump="NHL"] { border-color: var(--nhl); } .pick-jump button[data-jump="NBA"] { border-color: var(--nba); } .pick-jump button[data-jump="MLB"] { border-color: var(--mlb); }
+.pick-jump button[data-jump="NHL"] { border-color: var(--nhl); } .pick-jump button[data-jump="NBA"] { border-color: var(--nba); } .pick-jump button[data-jump="NCAAM"] { border-color: var(--ncaam); } .pick-jump button[data-jump="MLB"] { border-color: var(--mlb); }
 .picker-body h4 { margin: 0 0 0.5rem; font: 700 0.8rem/1 var(--display); letter-spacing: 0.14em; color: var(--muted); }
 .pick-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr)); gap: 0.5rem; }
 .pick {
@@ -293,6 +294,7 @@ aside { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
     <button class="chip" id="f-ncaaf" data-league="NCAAF" aria-pressed="false" style="--lc:var(--ncaaf)">NCAA FB</button>
     <button class="chip" id="f-nhl" data-league="NHL" aria-pressed="false" style="--lc:var(--nhl)">NHL</button>
     <button class="chip" id="f-nba" data-league="NBA" aria-pressed="false" style="--lc:var(--nba)">NBA</button>
+    <button class="chip" id="f-ncaam" data-league="NCAAM" aria-pressed="false" style="--lc:var(--ncaam)">NCAA MBB</button>
     <button class="chip" id="f-mlb" data-league="MLB" aria-pressed="false" style="--lc:var(--mlb)">MLB</button>
   </div>
   <div class="head-right">
@@ -309,7 +311,7 @@ aside { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
       <button class="btn solid" id="picker-done" type="button">Done</button>
     </header>
     <nav class="pick-jump" id="pick-jump" aria-label="Jump to league">
-      <button type="button" data-jump="NFL">NFL</button><button type="button" data-jump="NCAAF">NCAA FB</button><button type="button" data-jump="NHL">NHL</button><button type="button" data-jump="NBA">NBA</button><button type="button" data-jump="MLB">MLB</button>
+      <button type="button" data-jump="NFL">NFL</button><button type="button" data-jump="NCAAF">NCAA FB</button><button type="button" data-jump="NHL">NHL</button><button type="button" data-jump="NBA">NBA</button><button type="button" data-jump="NCAAM">NCAA MBB</button><button type="button" data-jump="MLB">MLB</button>
     </nav>
     <div class="picker-body" id="picker-body"></div>
   </div>
@@ -351,9 +353,10 @@ aside { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
 const ESPN = "https://site.api.espn.com/apis/site/v2/sports";
 const LEAGUES = {
   NFL:   { path: "football/nfl", sport: "football", injuries: true },
-  NCAAF: { path: "football/college-football", sport: "football" },
+  NCAAF: { path: "football/college-football", sport: "football", allGroup: 80 },
   NHL:   { path: "hockey/nhl", sport: "hockey", injuries: true },
   NBA:   { path: "basketball/nba", sport: "basketball", injuries: true },
+  NCAAM: { path: "basketball/mens-college-basketball", sport: "basketball", halves: true, allGroup: 50 },
   MLB:   { path: "baseball/mlb", sport: "baseball", injuries: true }
 };
 const $ = id => document.getElementById(id);
@@ -459,7 +462,7 @@ function liveClock(s, lg) {
   const n = s.type.name || "", sport = LEAGUES[lg].sport;
   if (sport === "baseball" || /HALFTIME|END_PERIOD|DELAY|INTERMISSION|END_OF/.test(n) || !s.displayClock) return s.type.shortDetail;
   const p = s.period;
-  const pre = sport === "hockey" ? (p > 3 ? "OT" : "P" + p) : (p > 4 ? "OT" : "Q" + p);
+  const pre = sport === "hockey" ? (p > 3 ? "OT" : "P" + p) : LEAGUES[lg].halves ? (p > 2 ? (p > 3 ? `${p - 2}OT` : "OT") : "H" + p) : (p > 4 ? "OT" : "Q" + p);
   return `${pre} · ${s.displayClock}`;
 }
 function parseOdds(o, aA, hA) {
@@ -543,10 +546,10 @@ async function loadScores() {
     const out = [];
     const d = await getJSON(`${ESPN}/${L.path}/scoreboard`);
     (d.events || []).forEach(e => out.push(parseEvent(lg, e, true)));
-    if (lg === "NCAAF" && favLeagues().has("NCAAF")) {
-      // Full FBS slate so college favorites outside the featured games still show
+    if (L.allGroup && favLeagues().has(lg)) {
+      // Full FBS / Division I slate so college favorites outside the featured games still show
       try {
-        const all = await getJSON(`${ESPN}/${L.path}/scoreboard?groups=80&limit=300`);
+        const all = await getJSON(`${ESPN}/${L.path}/scoreboard?groups=${L.allGroup}&limit=400`);
         (all.events || []).forEach(e => { if (!out.some(x => x.eid === e.id)) out.push(parseEvent(lg, e, false)); });
       } catch (e) {}
     }
@@ -750,7 +753,7 @@ const ICONS = {
 const icon = k => `<svg class="wx-icon" viewBox="0 0 32 32" aria-hidden="true">${ICONS[k] || ICONS.pc}</svg>`;
 const DOT = `<span class="poss-dot" aria-label="has the ball or power play"></span>`;
 const hasEdge = (g, side) => g.st === "live" && (g.lg === "NHL" ? !!g.pp && g.pp.team === g[side] : g.poss === side);
-const LC = { NFL: "var(--nfl)", NCAAF: "var(--ncaaf)", NHL: "var(--nhl)", NBA: "var(--nba)", MLB: "var(--mlb)" };
+const LC = { NFL: "var(--nfl)", NCAAF: "var(--ncaaf)", NHL: "var(--nhl)", NBA: "var(--nba)", NCAAM: "var(--ncaam)", MLB: "var(--mlb)" };
 const ORDER = { live: 0, pre: 1, final: 2 };
 const byStatus = (a, b) => ORDER[a.st] - ORDER[b.st] || (a.st === "final" ? b.date - a.date : a.date - b.date);
 const other = side => side === "away" ? "home" : "away";
@@ -1012,13 +1015,13 @@ function scoreFx(g, side) {
 // ---- Favorites picker: every team in each league ----
 // Pro leagues: the /teams feed lists every club. College: /teams?limit=1000 lists all ~760 NCAA schools
 // (with colors) but can't be filtered to FBS, so the FBS standings (group 80, every conference) give the
-// list of FBS teams and the /teams feed gives their colors. The old version took college teams from this
+// list of FBS teams and the /teams feed gives their colors. College basketball's /teams feed is exactly Division I. The old version took college teams from this
 // week's scoreboard, so any FBS team without a game that week (bowl season, bye weeks) was missing.
-const TEAM_MIN = { NFL: 32, NCAAF: 130, NHL: 32, NBA: 30, MLB: 30 };
+const TEAM_MIN = { NFL: 32, NCAAF: 130, NHL: 32, NBA: 30, NCAAM: 350, MLB: 30 };
 const teamCount = (obj, lg) => Object.keys(obj).filter(k => leagueOf(k) === lg).length;
 const listsComplete = obj => Object.keys(TEAM_MIN).every(lg => teamCount(obj, lg) >= TEAM_MIN[lg]);
-["lt-teams2", "lt-teams3"].forEach(k => { try { localStorage.removeItem(k); } catch (e) {} }); // old caches with partial college lists
-let teamLists = store.get("lt-teams4", null);
+["lt-teams2", "lt-teams3", "lt-teams4"].forEach(k => { try { localStorage.removeItem(k); } catch (e) {} }); // old caches with partial college lists
+let teamLists = store.get("lt-teams5", null);
 async function loadTeamLists() {
   if (teamLists && Date.now() - teamLists.at < DAY && listsComplete(teamLists.teams)) {
     Object.entries(teamLists.teams).forEach(([k, v]) => addTeam(leagueOf(k), { abbreviation: k.split(":")[1], shortDisplayName: v[0],
@@ -1036,7 +1039,7 @@ async function loadTeamLists() {
     return lgs.flatMap(l => (l.teams || []).map(x => x.team));
   };
   await Promise.allSettled([
-    ...["NFL", "NHL", "NBA", "MLB"].map(async lg => (await teamsFeed(lg)).forEach(t => keep(addTeam(lg, t, true)))),
+    ...["NFL", "NHL", "NBA", "NCAAM", "MLB"].map(async lg => (await teamsFeed(lg)).forEach(t => keep(addTeam(lg, t, true)))),
     (async () => {
       const [all, st] = await Promise.all([teamsFeed("NCAAF"),
         getJSON(`https://site.api.espn.com/apis/v2/sports/${LEAGUES.NCAAF.path}/standings?group=80`)]);
@@ -1050,18 +1053,18 @@ async function loadTeamLists() {
   fixFavAliases();
   if (!$("picker").hidden) renderPicker();
   renderFavs();
-  if (listsComplete(teams)) { teamLists = { at: Date.now(), teams }; store.set("lt-teams4", teamLists); }
+  if (listsComplete(teams)) { teamLists = { at: Date.now(), teams }; store.set("lt-teams5", teamLists); }
   else setTimeout(() => loadTeamLists().catch(() => {}), 60000); // a league didn't load: try again in a minute, don't cache a partial list
 }
 function renderPicker() {
-  $("picker-body").innerHTML = ["NFL", "NCAAF", "NHL", "NBA", "MLB"].map(lg => {
+  $("picker-body").innerHTML = ["NFL", "NCAAF", "NHL", "NBA", "NCAAM", "MLB"].map(lg => {
     const inLg = Object.keys(TEAMS).filter(t => leagueOf(t) === lg && TEAMS[t][3] !== "TBD");
     const full = inLg.some(t => TEAMS[t].listed);
     const teams = inLg.filter(t => !full || TEAMS[t].listed || favs.has(t)).sort((a, b) => TEAMS[a][0].localeCompare(TEAMS[b][0]));
     const body = teams.length
       ? `<div class="pick-row">${teams.map(t => `<button type="button" class="pick" data-team="${t}" aria-pressed="${favs.has(t)}">${teamBox(t)}${esc(TEAMS[t][0])}${STAR}</button>`).join("")}</div>`
       : `<p>Loading teams…</p>`;
-    return `<div id="pick-${lg}"><h4>${lg === "NCAAF" ? "NCAA FOOTBALL" : lg}</h4>${body}</div>`;
+    return `<div id="pick-${lg}"><h4>${{ NCAAF: "NCAA FOOTBALL", NCAAM: "NCAA MEN'S BASKETBALL" }[lg] || lg}</h4>${body}</div>`;
   }).join("");
 }
 
