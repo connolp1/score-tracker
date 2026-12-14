@@ -361,7 +361,6 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 };
-try { localStorage.removeItem("lt-teams2"); } catch (e) {} // old, possibly incomplete team cache
 // Inside the Claude viewer outside sites are blocked, so the page falls back to a saved snapshot
 // of the same ESPN feeds published next to it (snap/*.json). On a normal website it always reads live.
 let snapshotAt = null;
@@ -384,14 +383,29 @@ const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "
 // ---- Teams: key "LEAGUE:ABBR" -> [name, primary, secondary, abbr] ----
 const TEAMS = {};
 const hex = c => c && /^[0-9a-f]{6}$/i.test(c) ? "#" + c.toUpperCase() : null;
-function addTeam(lg, t) {
-  const key = `${lg}:${t.abbreviation}`;
+// ESPN sometimes spells one team two ways (teams feed "UTAH", scoreboard "UTA"; "AF"/"AFA"; "BUF"/"BUFF"),
+// so teams are matched by ESPN id: the first spelling seen is the key, the others become aliases.
+// The team lists load before the first scores, so the teams-feed spelling is normally the key.
+const ID_KEY = {}, ALIAS = {};
+function addTeam(lg, t, listed) {
+  let key = `${lg}:${t.abbreviation}`;
+  const idk = t.id && t.abbreviation !== "TBD" ? `${lg}#${t.id}` : null;
+  if (idk) {
+    if (!ID_KEY[idk]) ID_KEY[idk] = key;
+    else if (ID_KEY[idk] !== key) {
+      ALIAS[key] = ID_KEY[idk]; key = ID_KEY[idk];
+      if (favs.has(`${lg}:${t.abbreviation}`)) { favs.delete(`${lg}:${t.abbreviation}`); favs.add(key); saveFavs(); }
+    }
+  }
+  if (listed && TEAMS[key]) TEAMS[key].listed = true;
   if (!TEAMS[key] || !TEAMS[key].full) {
     const p = hex(t.color) || "#3A4A66";
     let s = hex(t.alternateColor) || "#FFFFFF";
     if (s === p) s = "#FFFFFF";
     TEAMS[key] = [t.shortDisplayName || t.name || t.displayName, p, s, t.abbreviation];
     TEAMS[key].full = t.displayName;
+    TEAMS[key].id = t.id;
+    if (listed) TEAMS[key].listed = true;
   }
   return key;
 }
@@ -456,10 +470,11 @@ function parseOdds(o, aA, hA) {
   const cl = ps && ps.close && ps.close.line, op = ps && ps.open && ps.open.line;
   const mlc = ml && ml.close && ml.close.odds, mlo = ml && ml.open && ml.open.odds;
   const to = tot && tot.open && tot.open.line;
+  const mlv = o[side + "TeamOdds"] && o[side + "TeamOdds"].moneyLine;   // live lines (summary "pickcenter") use this shape
   return {
     spread: cl ? `${fA} ${cl}` : (o.details || "—"),
     total: o.overUnder != null ? `O/U ${o.overUnder}` : "—",
-    ml: mlc ? `${fA} ${mlc}` : "—",
+    ml: mlc ? `${fA} ${mlc}` : mlv != null ? `${fA} ${mlv > 0 ? "+" : ""}${mlv}` : "—",
     open: [op ? `${fA} ${op}` : null, to ? `O/U ${String(to).replace(/^[ou]/i, "")}` : null, mlo ? `${fA} ${mlo}` : null]
   };
 }
@@ -472,16 +487,25 @@ function parseEvent(lg, e, top) {
   const g = { id: `${lg}-${e.id}`, eid: e.id, lg, st, top, date: new Date(e.date), away: ak, home: hk,
     as: +away.score || 0, hs: +home.score || 0, rec: [rec(away), rec(home)] };
   g.clock = st === "pre" ? kickoff(g.date) : st === "final" ? e.status.type.shortDetail : liveClock(e.status, lg);
-  Object.assign(g, parseOdds(c.odds && c.odds[0], away.team.abbreviation, home.team.abbreviation));
+  g.abbr = [away.team.abbreviation, home.team.abbreviation];
+  Object.assign(g, parseOdds(c.odds && c.odds[0], ...g.abbr));
+  if (st === "pre" && g.spread !== "—") preOdds[g.id] = [g.spread, g.total, g.ml, Date.now()];
+  if (st === "live" && !(c.odds && c.odds.length)) applyLiveOdds(g);
   const s = c.situation;
   if (st === "live" && s) {
-    if (s.lastPlay && s.lastPlay.text) g.last = s.lastPlay.text;
+    if (s.lastPlay && s.lastPlay.text) g.last = s.lastPlay.text.trim();
     if (LEAGUES[lg].sport === "football") {
       const pid = s.possession;
       g.poss = pid === home.team.id ? "home" : pid === away.team.id ? "away" : null;
       g.down = s.downDistanceText || s.shortDownDistanceText || "";
       g.rz = !!s.isRedZone;
     }
+  }
+  if (lg === "NHL" && st === "live") {
+    const per = e.status.period || 1, len = per <= 3 || (e.season && e.season.type === 3) ? 1200 : 300;
+    g.now = (per - 1) * 1200 + Math.max(0, len - secs(e.status.displayClock));
+    g.ids = { [away.team.id]: ak, [home.team.id]: hk };
+    if (ppCache[g.id]) g.pp = powerPlay(g, ppCache[g.id]);
   }
   const v = c.venue;
   if (v) g.venue = { city: v.address && v.address.city, state: v.address && v.address.state, indoor: !!v.indoor };
@@ -496,9 +520,24 @@ const venueWx = {};      // "city|state" -> wx
 let feedOK = false, lastUpdate = null, firstLoad = true;
 let favs = new Set(store.get("lt-favs2", ["NFL:BUF", "NHL:NYR", "NCAAF:OSU"]));
 const saveFavs = () => store.set("lt-favs2", [...favs]);
+function fixFavAliases() {
+  const moved = [...favs].filter(k => ALIAS[k]);
+  moved.forEach(k => { favs.delete(k); favs.add(ALIAS[k]); });
+  if (moved.length) saveFavs();
+}
 const isFavGame = g => favs.has(g.away) || favs.has(g.home);
 const favLeagues = () => new Set([...favs].map(leagueOf));
 
+// ESPN drops the odds from the scoreboard once a game starts; the live line comes from the game summary
+// instead, and the last pregame line (remembered on this device) becomes the "from" line.
+const preOdds = store.get("lt-pre", {});
+function applyLiveOdds(g) {
+  const o = statsCache[g.id] && statsCache[g.id].odds;
+  if (!o) return;
+  Object.assign(g, parseOdds(o, ...g.abbr));
+  const pre = preOdds[g.id];
+  g.open = pre ? [pre[0], pre[1], pre[2]] : [];
+}
 async function loadScores() {
   const jobs = Object.entries(LEAGUES).map(async ([lg, L]) => {
     const out = [];
@@ -521,6 +560,8 @@ async function loadScores() {
     else { const lg = Object.keys(LEAGUES)[i]; next.push(...games.filter(g => g.lg === lg)); } // keep last good data for a failed league
   });
   if (!anyOK) throw new Error("all feeds failed");
+  Object.keys(preOdds).forEach(k => { if (Date.now() - preOdds[k][3] > 4 * DAY) delete preOdds[k]; });
+  store.set("lt-pre", preOdds);
   // keep stats/last play from earlier polls
   next.forEach(g => { const old = games.find(o => o.id === g.id); if (old && !g.last && old.last) g.last = old.last; });
   // score changes -> wipe effect after render
@@ -545,16 +586,56 @@ const STAT_PREFS = {
   basketball: [["fieldGoalPct", "FG %"], ["threePointFieldGoalPct", "3PT %"], ["totalRebounds", "Rebounds"], ["assists", "Assists"], ["turnovers", "Turnovers"], ["steals", "Steals"]],
   baseball: [["hits", "Hits"], ["runs", "Runs"], ["errors", "Errors"], ["homeRuns", "Home runs"], ["strikeouts", "Strikeouts"]]
 };
-const numVal = v => { if (v == null) return NaN; const s = String(v); if (/^\d+:\d{2}$/.test(s)) { const [m, x] = s.split(":"); return +m + x / 60; } return /^-?\d+(\.\d+)?%?$/.test(s) ? parseFloat(s) : NaN; };
+const numVal = v => { if (v == null) return NaN; const s = String(v).trim(); if (/^\d+:\d{2}$/.test(s)) { const [m, x] = s.split(":"); return +m + x / 60; } return /^-?\d+(\.\d+)?%?$/.test(s) ? parseFloat(s) : NaN; };
+// ---- NHL power plays ----
+// ESPN has no "power play now" field, so we rebuild it from the play-by-play: penalties (with minutes)
+// and goals, on one game clock in seconds. Penalties called at the same moment on both teams offset.
+const ppCache = {};
+const secs = t => { const m = String(t || "").match(/(\d+):(\d+)/); return m ? +m[1] * 60 + +m[2] : 0; };
+const absT = p => ((p.period && p.period.number) || 1) * 1200 - 1200 + secs(p.clock && p.clock.displayValue);
+function penaltyLog(plays) {
+  const pens = [], goals = [];
+  plays.forEach(p => {
+    const t = p.type || {}, team = p.team && p.team.id;
+    if (!team) return;
+    if (p.scoringPlay) goals.push({ team, at: absT(p) });
+    const min = +t.penaltyMinutes, kind = String(t.penaltyType || "");
+    if (min > 0 && !/misconduct|shot/i.test(kind + " " + t.text)) pens.push({ team, at: absT(p), min });
+  });
+  // offsetting: same moment, same minutes, opposite teams cancel in pairs
+  const live = [];
+  pens.forEach(p => {
+    const i = live.findIndex(q => q.at === p.at && q.min === p.min && q.team !== p.team && !q.gone);
+    if (i >= 0) live[i].gone = true; else live.push({ ...p });
+  });
+  return { pens: live.filter(p => !p.gone), goals };
+}
+function powerPlay(g, log) {
+  const now = g.now, left = {};
+  log.pens.forEach(p => {
+    let end = p.at + p.min * 60;
+    if (p.min <= 4) {   // minors end early on a goal by the other team
+      const goal = log.goals.find(x => x.team !== p.team && x.at >= p.at && x.at < end);
+      if (goal) end = p.min === 4 && goal.at < p.at + 120 ? goal.at + 120 : goal.at;
+    }
+    if (p.at <= now && now < end) (left[p.team] = left[p.team] || []).push(end - now);
+  });
+  const ids = Object.keys(g.ids), n = id => Math.min(2, (left[id] || []).length);
+  if (n(ids[0]) === n(ids[1])) return null;
+  const short = n(ids[0]) > n(ids[1]) ? ids[0] : ids[1], on = ids.find(id => id !== short);
+  const rem = Math.min(...left[short]);
+  return { team: g.ids[on], t: `${Math.floor(rem / 60)}:${String(rem % 60).padStart(2, "0")}` };
+}
+
 async function loadStats(g) {
   const c = statsCache[g.id];
-  if (c && Date.now() - c.at < 30000) return;
+  if (c && Date.now() - c.at < (g.lg === "NHL" || g === featuredGame() ? 30000 : 50000)) return;
   try {
     const d = await getJSON(`${ESPN}/${LEAGUES[g.lg].path}/summary?event=${g.eid}`);
     const teams = (d.boxscore && d.boxscore.teams) || [];
     const byAbbr = {};
-    teams.forEach(t => { byAbbr[t.team.abbreviation] = Object.fromEntries((t.statistics || []).map(s => [s.name, s])); });
-    const A = byAbbr[TEAMS[g.away][3]], H = byAbbr[TEAMS[g.home][3]];
+    teams.forEach(t => { byAbbr[t.team.abbreviation] = byAbbr["#" + t.team.id] = Object.fromEntries((t.statistics || []).map(s => [s.name, s])); });
+    const A = byAbbr["#" + TEAMS[g.away].id] || byAbbr[g.abbr[0]], H = byAbbr["#" + TEAMS[g.home].id] || byAbbr[g.abbr[1]];
     const stats = [];
     if (A && H && g.st !== "pre") {
       const used = new Set();
@@ -562,20 +643,23 @@ async function loadStats(g) {
         if (stats.length >= 5 || used.has(label) || !A[name] || !H[name]) continue;
         const a = numVal(A[name].displayValue), h = numVal(H[name].displayValue);
         if (isNaN(a) || isNaN(h)) continue;
-        stats.push([label, a, h, A[name].displayValue, H[name].displayValue]); used.add(label);
+        stats.push([label, a, h, String(A[name].displayValue).trim(), String(H[name].displayValue).trim()]); used.add(label);
       }
       for (const name of Object.keys(A)) {   // fill up with any other numeric stats
         if (stats.length >= 5) break;
         if (!H[name]) continue;
         const a = numVal(A[name].displayValue), h = numVal(H[name].displayValue), label = A[name].label || name;
         if (isNaN(a) || isNaN(h) || used.has(label)) continue;
-        stats.push([label, a, h, A[name].displayValue, H[name].displayValue]); used.add(label);
+        stats.push([label, a, h, String(A[name].displayValue).trim(), String(H[name].displayValue).trim()]); used.add(label);
       }
     }
     let last = null;
-    if (d.plays && d.plays.length) last = d.plays[d.plays.length - 1].text;
-    statsCache[g.id] = { at: Date.now(), stats, last };
-  } catch (e) { statsCache[g.id] = { at: Date.now(), stats: (c && c.stats) || [], last: c && c.last }; }
+    if (d.plays && d.plays.length) last = String(d.plays[d.plays.length - 1].text || "").trim();
+    if (g.lg === "NHL" && d.plays) { ppCache[g.id] = penaltyLog(d.plays); g.pp = g.st === "live" ? powerPlay(g, ppCache[g.id]) : null; }
+    const odds = (d.pickcenter && d.pickcenter[0]) || null;
+    statsCache[g.id] = { at: Date.now(), stats, last, odds };
+    if (g.st === "live") applyLiveOdds(g);
+  } catch (e) { statsCache[g.id] = { at: Date.now(), stats: (c && c.stats) || [], last: c && c.last, odds: c && c.odds }; }
 }
 
 // ---- Weather (Open-Meteo) ----
@@ -926,33 +1010,54 @@ function scoreFx(g, side) {
 }
 
 // ---- Favorites picker: every team in each league ----
-const TEAM_MIN = { NFL: 32, NCAAF: 60, NHL: 32, NBA: 30, MLB: 30 };
+// Pro leagues: the /teams feed lists every club. College: /teams?limit=1000 lists all ~760 NCAA schools
+// (with colors) but can't be filtered to FBS, so the FBS standings (group 80, every conference) give the
+// list of FBS teams and the /teams feed gives their colors. The old version took college teams from this
+// week's scoreboard, so any FBS team without a game that week (bowl season, bye weeks) was missing.
+const TEAM_MIN = { NFL: 32, NCAAF: 130, NHL: 32, NBA: 30, MLB: 30 };
 const teamCount = (obj, lg) => Object.keys(obj).filter(k => leagueOf(k) === lg).length;
 const listsComplete = obj => Object.keys(TEAM_MIN).every(lg => teamCount(obj, lg) >= TEAM_MIN[lg]);
-let teamLists = store.get("lt-teams3", null);
+["lt-teams2", "lt-teams3"].forEach(k => { try { localStorage.removeItem(k); } catch (e) {} }); // old caches with partial college lists
+let teamLists = store.get("lt-teams4", null);
 async function loadTeamLists() {
   if (teamLists && Date.now() - teamLists.at < DAY && listsComplete(teamLists.teams)) {
-    Object.entries(teamLists.teams).forEach(([k, v]) => { if (!TEAMS[k]) { TEAMS[k] = v.slice(0, 4); TEAMS[k].full = v[4]; } });
+    Object.entries(teamLists.teams).forEach(([k, v]) => addTeam(leagueOf(k), { abbreviation: k.split(":")[1], shortDisplayName: v[0],
+      color: v[1].slice(1), alternateColor: v[2].slice(1), displayName: v[4], id: v[5] }, true));
+    fixFavAliases();
+    if (!$("picker").hidden) renderPicker();
+    renderFavs();
     return;
   }
   const teams = {};
-  const keep = k => { teams[k] = [...TEAMS[k].slice(0, 4), TEAMS[k].full]; };
-  await Promise.allSettled(["NFL", "NHL", "NBA", "MLB"].map(async lg => {
-    const d = await getJSON(`${ESPN}/${LEAGUES[lg].path}/teams?limit=100`);
+  const keep = k => { teams[k] = [...TEAMS[k].slice(0, 4), TEAMS[k].full, TEAMS[k].id]; };
+  const teamsFeed = async lg => {
+    const d = await getJSON(`${ESPN}/${LEAGUES[lg].path}/teams?limit=1000`);
     const lgs = (d.sports && d.sports[0] && d.sports[0].leagues) || [];
-    lgs.forEach(l => (l.teams || []).forEach(({ team }) => keep(addTeam(lg, team))));
-  }));
-  try { // college: every FBS team on this week's schedule
-    const d = await getJSON(`${ESPN}/${LEAGUES.NCAAF.path}/scoreboard?groups=80&limit=300`);
-    (d.events || []).forEach(e => e.competitions[0].competitors.forEach(c => keep(addTeam("NCAAF", c.team))));
-  } catch (e) {}
+    return lgs.flatMap(l => (l.teams || []).map(x => x.team));
+  };
+  await Promise.allSettled([
+    ...["NFL", "NHL", "NBA", "MLB"].map(async lg => (await teamsFeed(lg)).forEach(t => keep(addTeam(lg, t, true)))),
+    (async () => {
+      const [all, st] = await Promise.all([teamsFeed("NCAAF"),
+        getJSON(`https://site.api.espn.com/apis/v2/sports/${LEAGUES.NCAAF.path}/standings?group=80`)]);
+      const byId = Object.fromEntries(all.map(t => [t.id, t]));
+      const fbs = [];
+      const walk = n => { ((n.standings && n.standings.entries) || []).forEach(e => fbs.push(e.team)); (n.children || []).forEach(walk); };
+      walk(st);
+      fbs.forEach(t => keep(addTeam("NCAAF", byId[t.id] || t, true)));
+    })()
+  ]);
+  fixFavAliases();
   if (!$("picker").hidden) renderPicker();
-  if (listsComplete(teams)) { teamLists = { at: Date.now(), teams }; store.set("lt-teams3", teamLists); }
+  renderFavs();
+  if (listsComplete(teams)) { teamLists = { at: Date.now(), teams }; store.set("lt-teams4", teamLists); }
   else setTimeout(() => loadTeamLists().catch(() => {}), 60000); // a league didn't load: try again in a minute, don't cache a partial list
 }
 function renderPicker() {
   $("picker-body").innerHTML = ["NFL", "NCAAF", "NHL", "NBA", "MLB"].map(lg => {
-    const teams = Object.keys(TEAMS).filter(t => leagueOf(t) === lg).sort((a, b) => TEAMS[a][0].localeCompare(TEAMS[b][0]));
+    const inLg = Object.keys(TEAMS).filter(t => leagueOf(t) === lg && TEAMS[t][3] !== "TBD");
+    const full = inLg.some(t => TEAMS[t].listed);
+    const teams = inLg.filter(t => !full || TEAMS[t].listed || favs.has(t)).sort((a, b) => TEAMS[a][0].localeCompare(TEAMS[b][0]));
     const body = teams.length
       ? `<div class="pick-row">${teams.map(t => `<button type="button" class="pick" data-team="${t}" aria-pressed="${favs.has(t)}">${teamBox(t)}${esc(TEAMS[t][0])}${STAR}</button>`).join("")}</div>`
       : `<p>Loading teams…</p>`;
@@ -993,7 +1098,9 @@ async function refresh() {
     const scored = await loadScores();
     feedOK = true; lastUpdate = new Date();
     const f = featuredGame(), r = rotGames();
-    await Promise.allSettled([f && f.st !== "pre" ? loadStats(f) : null, r.length ? loadStats(r[rotIdx % r.length]) : null]);
+    const want = new Set([f && f.st !== "pre" ? f : null, r.length ? r[rotIdx % r.length] : null,
+      ...games.filter(g => g.st === "live")].filter(Boolean));   // every live game: power plays and live betting lines
+    await Promise.allSettled([...want].map(loadStats));
     renderAll();
     scored.forEach(([g, side]) => scoreFx(g, side));
   } catch (e) { err = true; console.warn(e); if (!games.length) renderAll(); }
@@ -1011,7 +1118,8 @@ async function weatherRefresh() {
 }
 
 renderAll(); renderWeather(); tickClock(); renderStatus(false);
-refresh().then(() => { slowRefresh(); loadTeamLists().catch(() => {}).then(renderAll); });
+// Team lists first (instant from the 1-day cache), so scores use the same team keys as the picker
+loadTeamLists().catch(() => {}).then(refresh).then(() => { slowRefresh(); renderAll(); });
 weatherRefresh();
 setInterval(slowRefresh, 10 * 60000);
 setInterval(weatherRefresh, 15 * 60000);
